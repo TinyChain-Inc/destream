@@ -69,13 +69,69 @@ use std::convert::Infallible;
 use std::fmt;
 
 use bytes::Bytes;
-use futures::Stream;
+use futures::{stream, Stream, StreamExt};
 use uuid::Uuid;
 
 mod events;
 mod impls;
 
 pub use events::Event;
+
+macro_rules! primitive_arrays {
+    ($($ty:ty: $encode:ident, $try_encode:ident;)*) => {$(
+        #[doc = concat!("Encode an array of ", stringify!($ty), " values.")]
+        fn $encode<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+        where
+            T: IntoIterator<Item = $ty> + Send + Unpin + 'en,
+            S: Stream<Item = T> + Send + Unpin + 'en,
+            T::IntoIter: Send + Unpin + 'en,
+        {
+            self.$try_encode(chunks.map(Ok))
+        }
+
+        #[doc = concat!("Encode fallible blocks of ", stringify!($ty), " values as one array.")]
+        fn $try_encode<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+        where
+            T: IntoIterator<Item = $ty> + Send + Unpin + 'en,
+            S: Stream<Item = Result<T, Self::Error>> + Send + Unpin + 'en,
+            T::IntoIter: Send + Unpin + 'en,
+        {
+            encode_array_as_seq(self, chunks)
+        }
+    )*};
+}
+
+macro_rules! array_pairs {
+    ($($ty:ty: $try_encode:ident;)*) => {$(
+        /// Encode pairs as a sequence, or as an interleaved array in a packed format.
+        fn $try_encode<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+        where
+            T: IntoIterator<Item = [$ty; 2]> + Send + Unpin + 'en,
+            S: Stream<Item = Result<T, Self::Error>> + Send + Unpin + 'en,
+            T::IntoIter: Send + Unpin + 'en,
+        {
+            encode_array_as_seq(
+                self,
+                chunks.map(|chunk| chunk.map(|pairs| pairs.into_iter().map(|[re, im]| (re, im)))),
+            )
+        }
+    )*};
+}
+
+fn encode_array_as_seq<'en, E, T, S>(encoder: E, chunks: S) -> Result<E::Ok, E::Error>
+where
+    E: Encoder<'en>,
+    T: IntoIterator + 'en,
+    T::Item: IntoStream<'en> + Send + 'en,
+    T::IntoIter: Send + 'en,
+    S: Stream<Item = Result<T, E::Error>> + Send + 'en,
+{
+    let values = chunks.map(|chunk| match chunk {
+        Ok(chunk) => futures::future::Either::Left(stream::iter(chunk.into_iter().map(Ok))),
+        Err(error) => futures::future::Either::Right(stream::iter([Err(error)])),
+    });
+    encoder.try_encode_seq_stream(values.flatten())
+}
 
 /// A stream encoding error
 pub trait Error {
@@ -269,82 +325,37 @@ pub trait Encoder<'en>: Sized {
     /// Encode an `f64` value.
     fn encode_f64(self, v: f64) -> Result<Self::Ok, Self::Error>;
 
-    /// Encode an array of `bool`s.
-    fn encode_array_bool<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = bool> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
+    primitive_arrays! {
+        bool: encode_array_bool, try_encode_array_bool;
+        i8: encode_array_i8, try_encode_array_i8;
+        i16: encode_array_i16, try_encode_array_i16;
+        i32: encode_array_i32, try_encode_array_i32;
+        i64: encode_array_i64, try_encode_array_i64;
+        u8: encode_array_u8, try_encode_array_u8;
+        u16: encode_array_u16, try_encode_array_u16;
+        u32: encode_array_u32, try_encode_array_u32;
+        u64: encode_array_u64, try_encode_array_u64;
+        f32: encode_array_f32, try_encode_array_f32;
+        f64: encode_array_f64, try_encode_array_f64;
+    }
 
-    /// Encode an array of `i8`s.
-    fn encode_array_i8<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i8> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
+    array_pairs! {
+        f32: try_encode_array_f32_pairs;
+        f64: try_encode_array_f64_pairs;
+    }
 
-    /// Encode an array of `i16`s.
-    fn encode_array_i16<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
+    /// Encode a sequence from a fallible stream of values.
+    fn try_encode_seq_stream<T, S>(self, values: S) -> Result<Self::Ok, Self::Error>
     where
-        T: IntoIterator<Item = i16> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `i32`s.
-    fn encode_array_i32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `i64`s.
-    fn encode_array_i64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = i64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `u8`s.
-    fn encode_array_u8<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u8> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `u16`s.
-    fn encode_array_u16<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u16> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `u32`s.
-    fn encode_array_u32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `u64`s.
-    fn encode_array_u64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = u64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `f32`s.
-    fn encode_array_f32<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = f32> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
-
-    /// Encode an array of `f64`s.
-    fn encode_array_f64<T, S>(self, chunks: S) -> Result<Self::Ok, Self::Error>
-    where
-        T: IntoIterator<Item = f64> + Send + Unpin + 'en,
-        S: Stream<Item = T> + Send + Unpin + 'en,
-        <T as IntoIterator>::IntoIter: Send + Unpin + 'en;
+        T: IntoStream<'en> + Send + 'en,
+        S: Stream<Item = Result<T, Self::Error>> + Send + 'en,
+    {
+        self.encode_events(
+            stream::iter([Ok(Event::SeqStart(None))])
+                .chain(values.map(|value| value.map(Event::Value)))
+                .chain(stream::iter([Ok(Event::End)])),
+        )
+    }
 
     /// Encode borrowed or owned UTF-8 text. The encoder may retain the input
     /// for the output lifetime; ownership and cloning are not required.
