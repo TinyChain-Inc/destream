@@ -103,6 +103,25 @@ pub trait Decoder: Send {
     /// Inspect the next value's shape without consuming it.
     async fn peek_kind(&mut self) -> Result<Kind, Self::Error>;
 
+    /// Check whether the next value is a packed primitive array.
+    async fn peek_array(&mut self) -> Result<bool, Self::Error> {
+        async { Ok(false) }
+    }
+
+    /// Open a packed primitive array if present. A false result consumes no input.
+    /// Consume an open array through `next_array_element` before decoding other values.
+    async fn open_array(&mut self) -> Result<bool, Self::Error> {
+        async { Ok(false) }
+    }
+
+    /// Decode the next primitive of an open packed array. None consumes its closing delimiter.
+    async fn next_array_element<V: Visitor>(
+        &mut self,
+        _visitor: V,
+    ) -> Result<Option<V::Value>, Self::Error> {
+        async { Err(Self::Error::custom("no open packed array")) }
+    }
+
     /// Open one container, consuming an immediate closing delimiter if empty.
     async fn open_container(
         &mut self,
